@@ -89,8 +89,8 @@ static bool doInstall(bool desktop) {
     if (desktop) shortcut(known(FOLDERID_Desktop) + L"\\PhantomFrame.lnk", exe, L"", dir);
     HKEY k;
     if (RegCreateKeyExW(HKEY_CURRENT_USER, kUninstKey, 0, nullptr, 0, KEY_WRITE, nullptr, &k, nullptr) == ERROR_SUCCESS) {
-        regStr(k, L"DisplayName", L"PhantomFrame"); regStr(k, L"DisplayVersion", kVer); regStr(k, L"Publisher", L"Percy");
-        regStr(k, L"DisplayIcon", exe); regStr(k, L"InstallLocation", dir); regStr(k, L"URLInfoAbout", L"https://percyweb.space");
+        regStr(k, L"DisplayName", L"PhantomFrame"); regStr(k, L"DisplayVersion", kVer); regStr(k, L"Publisher", L"rpatty-dev");
+        regStr(k, L"DisplayIcon", exe); regStr(k, L"InstallLocation", dir); regStr(k, L"URLInfoAbout", L"https://github.com/rpatty-dev/phantomframe");
         regStr(k, L"UninstallString", L"\"" + un + L"\" --uninstall"); regStr(k, L"QuietUninstallString", L"\"" + un + L"\" --uninstall /S");
         regDw(k, L"NoModify", 1); regDw(k, L"NoRepair", 1);
         WIN32_FILE_ATTRIBUTE_DATA fa; if (GetFileAttributesExW(exe.c_str(), GetFileExInfoStandard, &fa)) regDw(k, L"EstimatedSize", fa.nFileSizeLow / 1024 + 64);
@@ -175,8 +175,8 @@ static void paint() {
     int st = gState;
 
     // brand row + close
-    hexc(T_TEXT); txDot(L"PERCY.", fBrand, {28, 18, 200, 50});
-    hexc(T_MUTED); tx(gUninstall ? L"/  UNINSTALLER" : L"/  INSTALLER", fSmall, {112, 18, 300, 50});
+    hexc(T_TEXT); txDot(L"RPATTY.", fBrand, {28, 18, 220, 50});
+    hexc(T_MUTED); tx(gUninstall ? L"/  UNINSTALLER" : L"/  INSTALLER", fSmall, {132, 18, 320, 50});
     hexc(in(rClose) ? T_ACC : T_SOFT); rr(rClose, 10); hexc(T_LINE); rs(rClose, 10, 2);
     hexc(T_TEXT); rt->DrawLine({rClose.left + 12, rClose.top + 12}, {rClose.right - 12, rClose.bottom - 12}, br, 2.5f);
     rt->DrawLine({rClose.right - 12, rClose.top + 12}, {rClose.left + 12, rClose.bottom - 12}, br, 2.5f);

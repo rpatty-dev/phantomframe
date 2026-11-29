@@ -391,7 +391,7 @@ static bool isInstalled() {
     return lower(p).find(L"\\programs\\phantomframe\\") != std::wstring::npos;
 }
 
-// theme: percyweb.space (near-black, chunky borders, hard offset shadows, red accent)
+// theme: (near-black, chunky borders, hard offset shadows, red accent)
 enum : uint32_t { T_BG = 0x0b0b0b, T_SOFT = 0x141414, T_PANEL = 0x181818, T_TEXT = 0xf5f2ee, T_MUTED = 0xb9b3ac,
                   T_LINE = 0x2a2a2a, T_ACC = 0xd9232e, T_ACCD = 0xb71822 };
 static IDWriteFactory* gDW; static ID2D1SolidColorBrush* brAcc;
@@ -619,7 +619,7 @@ static void drawUI() {
 
         // footer
         hexc(T_MUTED, 0.8f);
-        wchar_t ft[160]; swprintf(ft, 160, L"M / HOME  menu   ·   F  frame gen   ·   T  tearing   ·   F11  full screen        PhantomFrame %hs  ·  percyweb.space", APP_VERSION);
+        wchar_t ft[160]; swprintf(ft, 160, L"M / HOME  menu   ·   F  frame gen   ·   T  tearing   ·   F11  full screen        PhantomFrame %hs  ·  github.com/rpatty-dev", APP_VERSION);
         txt(ft, fSmall, {0, PH - 46, PW, PH - 14});
         dc->SetTransform(&I); dc->PopLayer();
     }

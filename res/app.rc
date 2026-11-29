@@ -10,12 +10,12 @@ BEGIN
   BEGIN
     BLOCK "040904B0"
     BEGIN
-      VALUE "CompanyName", "Percy"
+      VALUE "CompanyName", "rpatty-dev"
       VALUE "FileDescription", "PhantomFrame"
       VALUE "ProductName", "PhantomFrame"
       VALUE "ProductVersion", PF_VERSION
       VALUE "FileVersion", PF_VERSION
-      VALUE "LegalCopyright", "Percy"
+      VALUE "LegalCopyright", "rpatty-dev"
     END
   END
   BLOCK "VarFileInfo"
