@@ -1,7 +1,7 @@
-// PhantomFrame - low-latency capture card viewer with GPU motion-compensated 30->60fps frame generation.
-// Win32 + Media Foundation (capture) + D3D11 compute (framegen) + WASAPI (audio passthrough).
-// Keys: F11 / Alt+Enter / double-click = fullscreen, F = framegen on/off, T = tearing (lowest latency),
-//       R = full/limited range, Esc = quit.
+// PhantomFrame - low-latency capture card viewer with GPU motion-compensated frame generation (30 -> 60/120/max fps).
+// Win32 + Media Foundation (capture) + D3D11 compute (frame gen) + Direct2D (settings UI) + WASAPI (audio passthrough).
+// Keys: M / Tab / Home = settings, F11 / Alt+Enter / double-click = full screen, F = frame gen on/off,
+//       T = tearing (lowest latency), R = full/limited range, Esc = close settings or quit.
 // Args: --list  --dev N  --mode N  --audio "name part"  --noaudio
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -287,7 +287,7 @@ static void audioThread(std::wstring want) {
 }
 
 // ---------------------------------------------------------------- GPU
-#include "build/shaders.h"   // precompiled from shaders.hlsl by gen_shaders.cpp
+#include "shaders.h"   // generated at build time from shaders.hlsl by tools/gen_shaders.cpp
 
 static ID3D11Buffer *gCB, *gCBV; static ID3D11SamplerState* gSmp;
 static ID3D11Device* D; static ID3D11DeviceContext* C; static IDXGISwapChain1* SC;
@@ -742,7 +742,7 @@ static void renderThread() {
         }
         if (mb) { if (p) { if (b2) { b2->Unlock2D(); b2->Release(); } else mb->Unlock(); } mb->Release(); }
         if (!haveB) continue;
-        if (realOnly && !fresh && (gLS || !U.busy)) continue;   // 30 fps / Lossless Scaling mode: present only real frames
+        if (realOnly && !fresh && (gLS || !U.busy)) continue;   // 30 fps / external frame-gen mode: present only real frames
         double target = fsel == 1 ? 60 : fsel == 2 ? 120 : 0, Pd = target > 0 ? std::max(1 / target, vb) : vb;
         if (!realOnly && target > 0) {                  // fixed output rate below the display refresh
             if (tn < nextP - vb * 0.5) continue;
