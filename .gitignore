@@ -1,8 +1,1 @@
-recordings/
-__pycache__/
-*.bak
-*.bak-*
-*.npy
-settings.json
-.venv/
-native/build/
+build/

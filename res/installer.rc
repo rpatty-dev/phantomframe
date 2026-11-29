@@ -1,7 +1,7 @@
 #include <winver.h>
 #include "version.h"
-1 ICON "../assets/icon.ico"
-1 24 "app.manifest"
+1 ICON "res/icon.ico"
+1 24 "res/app.manifest"
 101 10 "build/PhantomFrame.exe"
 VS_VERSION_INFO VERSIONINFO
 FILEVERSION PF_VERSION_RC
