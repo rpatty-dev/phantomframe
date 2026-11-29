@@ -1,4 +1,4 @@
-// Build-time tool: compiles shaders.hlsl into build/shaders.h, so PhantomFrame.exe ships bytecode
+// Build-time tool: compiles src/shaders.hlsl into build/shaders.h, so PhantomFrame.exe ships bytecode
 // and never loads the HLSL compiler at runtime (less RAM, faster start).
 #include <windows.h>
 #include <d3dcompiler.h>
@@ -6,7 +6,7 @@
 #include <string>
 
 int main() {
-    FILE* f = fopen("shaders.hlsl", "rb"); if (!f) { puts("shaders.hlsl not found"); return 1; }
+    FILE* f = fopen("src/shaders.hlsl", "rb"); if (!f) { puts("src/shaders.hlsl not found"); return 1; }
     std::string src; char b[4096]; size_t n; while ((n = fread(b, 1, sizeof b, f)) > 0) src.append(b, n); fclose(f);
     struct { const char *def, *target; } e[] = {{"E_CONV", "cs_5_0"}, {"E_DOWN", "cs_5_0"}, {"E_ME", "cs_5_0"}, {"E_MED", "cs_5_0"},
                                                  {"E_WARP", "cs_5_0"}, {"E_VS", "vs_5_0"}, {"E_PS", "ps_5_0"}};
