@@ -9,7 +9,6 @@
 #include <shellapi.h>
 #include <d3d11.h>
 #include <dxgi1_5.h>
-#include <d3dcompiler.h>
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mfreadwrite.h>
@@ -50,10 +49,9 @@ static bool gTearOK = false;
 static UINT W, H; static double gFps;
 static IMFSourceReader* gReader;
 static std::wstring gVidName;
-static HANDLE gEv;
 static LARGE_INTEGER gQpf;
 struct Ev { int t; float x, y; };   // 0 move, 1 down, 2 up (client px)
-static std::mutex gEvM; static std::vector<Ev> gEvQ;
+static std::mutex gEvM; static std::vector<Ev> gEvQ; static std::atomic<bool> gEvPending{false};
 static std::atomic<bool> gMenuKey{false}, gMenuOpen{false}, gUiHot{false}, gIsFull{false}, gStats{false}, gVig{false}, gHud{true}, gLS{false};
 static std::atomic<double> gLastMove{0};
 static std::atomic<int> gFpsSel{3};   // 0=30 1=60 2=120 3=max (display refresh)
@@ -64,7 +62,7 @@ static const char* APP_VERSION = PF_VERSION;
 static std::atomic<int> gUpd{0};          // 0 idle 1 checking 2 up to date 3 downloading 4 ready 5 failed 6 installing
 static std::atomic<bool> gAutoUpd{true};
 static std::mutex gUpdM; static std::wstring gUpdTag, gUpdFile;
-struct Shared { std::mutex m; std::vector<uint8_t> buf; bool fresh = false, afterDup = false; int dups = 0; double t = 0; } S;
+struct Shared { std::mutex m; IMFMediaBuffer* mb = nullptr; bool fresh = false; double t = 0; } S;
 
 static void die(const wchar_t* msg, HRESULT hr = 0) {
     wchar_t b[512]; swprintf(b, 512, L"%ls\n(0x%08X)", msg, (unsigned)hr);
@@ -140,8 +138,8 @@ static void openCapture(int dev, int mode, bool list) {
 static void captureThread() {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
-    const size_t sz = (size_t)W * H * 3 / 2;
-    std::vector<uint8_t> back(sz), sig, prevSig; bool lastDup = false;
+    std::vector<uint8_t> sig, prevSig;
+    sig.reserve((W / 8 + 1) * (H / 8 + 1)); prevSig.reserve(sig.capacity());
     while (!gQuit) {
         DWORD si, fl; LONGLONG ts; IMFSample* s = nullptr;
         HRESULT hr = gReader->ReadSample(VSTREAM, 0, &si, &fl, &ts, &s);
@@ -152,13 +150,13 @@ static void captureThread() {
         if (FAILED(s->ConvertToContiguousBuffer(&mb))) { s->Release(); continue; }
         BYTE* p = nullptr; LONG pitch = (LONG)W; DWORD len = 0; IMF2DBuffer* b2 = nullptr;
         if (SUCCEEDED(mb->QueryInterface(IID_PPV_ARGS(&b2))) && SUCCEEDED(b2->Lock2D(&p, &pitch)) && pitch > 0) {}
-        else { if (b2) { b2->Release(); b2 = nullptr; } pitch = (LONG)W; mb->Lock(&p, nullptr, &len); }
-        back.resize(sz);
-        for (UINT y = 0; y < H; y++) memcpy(&back[(size_t)y * W], p + (size_t)y * pitch, W);
-        const BYTE* uv = p + (size_t)pitch * H;
-        for (UINT y = 0; y < H / 2; y++) memcpy(&back[(size_t)W * H + (size_t)y * W], uv + (size_t)y * pitch, W);
+        else { if (b2) { b2->Release(); b2 = nullptr; } pitch = (LONG)W;
+               if (FAILED(mb->Lock(&p, nullptr, &len))) { mb->Release(); s->Release(); continue; } }
+        // duplicate-frame detection on a sparse luma grid, read straight from the capture buffer
+        sig.clear();
+        for (UINT y = 4; y < H; y += 8) { const BYTE* row = p + (size_t)y * pitch; for (UINT x = 4; x < W; x += 8) sig.push_back(row[x]); }
         if (b2) { b2->Unlock2D(); b2->Release(); } else mb->Unlock();
-        mb->Release(); s->Release();
+        s->Release();
         double arr = now(), tEst = arr;
         {
             static double minOff = 1e18, lastTs = -1; double tsS = ts / 1e7;
@@ -168,9 +166,6 @@ static void captureThread() {
             } else { minOff = 1e18; lastTs = -1; }
         }
 
-        // duplicate-frame detection on a sparse luma grid
-        sig.clear();
-        for (UINT y = 4; y < H; y += 8) for (UINT x = 4; x < W; x += 8) sig.push_back(back[(size_t)y * W + x]);
         bool dup = false;
         if (prevSig.size() == sig.size()) {
             uint64_t d = 0; for (size_t i = 0; i < sig.size(); i++) d += (uint64_t)abs((int)sig[i] - (int)prevSig[i]);
@@ -179,23 +174,19 @@ static void captureThread() {
         sig.swap(prevSig);
         {
             std::lock_guard<std::mutex> l(S.m);
-            if (!dup) { S.buf.swap(back); S.fresh = true; S.afterDup = lastDup; S.t = tEst; }
-            else S.dups++;
+            if (!dup) { if (S.mb) S.mb->Release(); S.mb = mb; mb = nullptr; S.fresh = true; S.t = tEst; }
         }
-        lastDup = dup;
+        if (mb) mb->Release();
         { static int tot = 0, nd = 0, secs = 0; static double t0 = now(); tot++; nd += dup;
           if (now() - t0 >= 1 && secs < 5) { logf("capture/s: %d frames, %d repeats", tot, nd); tot = nd = 0; t0 = now(); secs++; } }
-        SetEvent(gEv);
     }
 }
 
 // ---------------------------------------------------------------- audio passthrough
 static std::wstring lower(std::wstring s) { for (auto& c : s) c = (wchar_t)towlower(c); return s; }
-static void audioThread(std::wstring want) {
-    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    IMMDeviceEnumerator* en = nullptr;
-    if (FAILED(CoCreateInstance(kCLSID_MMDevEnum, nullptr, CLSCTX_ALL, kIID_MMDevEnum, (void**)&en))) return;
-    IMMDeviceCollection* col; if (FAILED(en->EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE, &col))) return;
+// Finds the capture card's audio input: --audio name match, else name tokens shared with the video device.
+static IMMDevice* pickCapture(IMMDeviceEnumerator* en, const std::wstring& want, bool log) {
+    IMMDeviceCollection* col; if (FAILED(en->EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE, &col))) return nullptr;
     std::vector<std::wstring> toks; std::wstring cur;
     static const wchar_t* skip[] = {L"video", L"audio", L"device", L"digital", L"interface", L"input", L"usb", L"the"};
     for (wchar_t c : lower(gVidName) + L" ") {
@@ -204,191 +195,109 @@ static void audioThread(std::wstring want) {
     }
     UINT n = 0; col->GetCount(&n); IMMDevice* cap = nullptr; int bestSc = 0;
     for (UINT i = 0; i < n; i++) {
-        IMMDevice* d; col->Item(i, &d); IPropertyStore* ps;
-        if (FAILED(d->OpenPropertyStore(STGM_READ, &ps))) continue;
+        IMMDevice* d; if (FAILED(col->Item(i, &d))) continue; IPropertyStore* ps;
+        if (FAILED(d->OpenPropertyStore(STGM_READ, &ps))) { d->Release(); continue; }
         PROPVARIANT v; PropVariantInit(&v); ps->GetValue(kFriendlyName, &v);
         std::wstring nm = lower(v.vt == VT_LPWSTR ? v.pwszVal : L""); PropVariantClear(&v); ps->Release();
-        int sc = 0; logf("audio endpoint: %ls", nm.c_str());
+        int sc = 0; if (log) logf("audio endpoint: %ls", nm.c_str());
         if (!want.empty()) sc = nm.find(lower(want)) != std::wstring::npos ? 100 : 0;
         else for (auto& t : toks) if (nm.find(t) != std::wstring::npos) sc++;
         if (want.empty() && !sc && nm.find(L"microphone") == std::wstring::npos)   // generic capture-card audio names
             for (auto k : {L"digital audio interface", L"usb digital audio", L"hdmi", L"capture", L"line"})
                 if (nm.find(k) != std::wstring::npos) { sc = 1; break; }
-        if (sc > bestSc) { bestSc = sc; cap = d; logf("audio: picked %ls", nm.c_str()); }
+        if (sc > bestSc) { bestSc = sc; if (cap) cap->Release(); cap = d; if (log) logf("audio: picked %ls", nm.c_str()); }
+        else d->Release();
     }
-    if (!cap) { logf("audio: no matching capture endpoint (use --audio)"); return; }
-    IMMDevice* outDev; if (FAILED(en->GetDefaultAudioEndpoint(eRender, eConsole, &outDev))) return;
-    IAudioClient *ci, *ro;
-    if (FAILED(cap->Activate(kIID_AudioClient, CLSCTX_ALL, nullptr, (void**)&ci))) return;
-    if (FAILED(outDev->Activate(kIID_AudioClient, CLSCTX_ALL, nullptr, (void**)&ro))) return;
-    WAVEFORMATEX* f; ci->GetMixFormat(&f);
-    logf("audio fmt: %u Hz %u ch %u bit tag %u", (unsigned)f->nSamplesPerSec, f->nChannels, f->wBitsPerSample, f->wFormatTag);
-    HRESULT ah = ci->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 0, 0, f, nullptr);
-    if (FAILED(ah)) { logf("audio: capture init failed %08X", (unsigned)ah); return; }
-    if (FAILED(ro->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-                              500000, 0, f, nullptr))) { logf("audio: render init failed"); return; }
-    HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr); ci->SetEventHandle(ev);
-    IAudioCaptureClient* cc; IAudioRenderClient* rc;
-    ci->GetService(kIID_AudioCapture, (void**)&cc); ro->GetService(kIID_AudioRender, (void**)&rc);
-    UINT32 rbuf; ro->GetBufferSize(&rbuf);
-    const UINT32 maxQueued = f->nSamplesPerSec * 30 / 1000, bpf = f->nBlockAlign; // cap latency at ~30ms
-    DWORD task = 0; AvSetMmThreadCharacteristicsW(L"Pro Audio", &task);
-    ci->Start(); ro->Start(); logf("audio running");
-    int aw = 0, ap = 0; double at = now();
-    while (!gQuit) {
-        if (now() - at >= 1) { static int n = 0; if (n++ < 5) logf("audio/s: %d frames, %d non-silent packets", aw, ap); aw = ap = 0; at = now(); }
-        if (WaitForSingleObject(ev, 200) != WAIT_OBJECT_0) continue;
-        UINT32 pk;
-        while (SUCCEEDED(cc->GetNextPacketSize(&pk)) && pk) {
-            BYTE* d; UINT32 fr; DWORD fl;
-            if (FAILED(cc->GetBuffer(&d, &fr, &fl, nullptr, nullptr))) break;
-            UINT32 pad = 0; ro->GetCurrentPadding(&pad);
-            if (pad < maxQueued) {
-                UINT32 nf = std::min(fr, rbuf - pad); BYTE* o;
-                if (nf && SUCCEEDED(rc->GetBuffer(nf, &o))) {
-                    if (fl & AUDCLNT_BUFFERFLAGS_SILENT) rc->ReleaseBuffer(nf, AUDCLNT_BUFFERFLAGS_SILENT);
-                    else { memcpy(o, d, (size_t)nf * bpf); rc->ReleaseBuffer(nf, 0); }
-                }
+    col->Release(); return cap;
+}
+
+static std::wstring defaultOutId(IMMDeviceEnumerator* en) {
+    IMMDevice* d; std::wstring id;
+    if (SUCCEEDED(en->GetDefaultAudioEndpoint(eRender, eConsole, &d))) {
+        LPWSTR s; if (SUCCEEDED(d->GetId(&s))) { id = s; CoTaskMemFree(s); } d->Release();
+    }
+    return id;
+}
+
+// One passthrough session. Returns when a device fails or the default output changes, so the caller can reconnect.
+static void audioSession(IMMDeviceEnumerator* en, IMMDevice* cap) {
+    IMMDevice* outDev = nullptr; IAudioClient *ci = nullptr, *ro = nullptr; WAVEFORMATEX* f = nullptr;
+    IAudioCaptureClient* cc = nullptr; IAudioRenderClient* rc = nullptr; HANDLE ev = nullptr; HRESULT hr;
+    std::wstring outId = defaultOutId(en);
+    if (FAILED(en->GetDefaultAudioEndpoint(eRender, eConsole, &outDev))) { logf("audio: no output device"); goto done; }
+    if (FAILED(cap->Activate(kIID_AudioClient, CLSCTX_ALL, nullptr, (void**)&ci)) ||
+        FAILED(outDev->Activate(kIID_AudioClient, CLSCTX_ALL, nullptr, (void**)&ro)) || FAILED(ci->GetMixFormat(&f))) goto done;
+    if (FAILED(hr = ci->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 0, 0, f, nullptr))) {
+        logf("audio: capture init failed %08X", (unsigned)hr); goto done; }
+    if (FAILED(hr = ro->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                                   500000, 0, f, nullptr))) { logf("audio: render init failed %08X", (unsigned)hr); goto done; }
+    ev = CreateEventW(nullptr, FALSE, FALSE, nullptr); ci->SetEventHandle(ev);
+    if (FAILED(ci->GetService(kIID_AudioCapture, (void**)&cc)) || FAILED(ro->GetService(kIID_AudioRender, (void**)&rc))) goto done;
+    {
+        UINT32 rbuf; ro->GetBufferSize(&rbuf);
+        const UINT32 maxQueued = f->nSamplesPerSec * 30 / 1000, bpf = f->nBlockAlign;   // cap latency at ~30ms
+        logf("audio running: %u Hz %u ch -> default output", (unsigned)f->nSamplesPerSec, f->nChannels);
+        ci->Start(); ro->Start();
+        int aw = 0, ap = 0; double at = now();
+        while (!gQuit) {
+            if (now() - at >= 1) {
+                static int n = 0; if (n++ < 5) logf("audio/s: %d frames, %d non-silent packets", aw, ap);
+                if (!aw) { static int st = 0; if (st++ < 3) logf("audio: capture stalled, reconnecting"); break; }
+                if (defaultOutId(en) != outId) { logf("audio: default output changed, reconnecting"); break; }
+                aw = ap = 0; at = now();
             }
-            cc->ReleaseBuffer(fr); aw += fr; ap += !(fl & AUDCLNT_BUFFERFLAGS_SILENT);
+            if (WaitForSingleObject(ev, 200) != WAIT_OBJECT_0) continue;
+            UINT32 pk; bool bad = false;
+            while (!bad && SUCCEEDED(hr = cc->GetNextPacketSize(&pk)) && pk) {
+                BYTE* d; UINT32 fr; DWORD fl;
+                if (FAILED(hr = cc->GetBuffer(&d, &fr, &fl, nullptr, nullptr))) { bad = true; break; }
+                UINT32 pad = 0;
+                if (FAILED(hr = ro->GetCurrentPadding(&pad))) bad = true;
+                else if (pad < maxQueued) {
+                    UINT32 nf = std::min(fr, rbuf - pad); BYTE* o;
+                    if (nf && SUCCEEDED(hr = rc->GetBuffer(nf, &o))) {
+                        if (fl & AUDCLNT_BUFFERFLAGS_SILENT) rc->ReleaseBuffer(nf, AUDCLNT_BUFFERFLAGS_SILENT);
+                        else { memcpy(o, d, (size_t)nf * bpf); rc->ReleaseBuffer(nf, 0); }
+                    } else if (nf) bad = true;
+                }
+                cc->ReleaseBuffer(fr); aw += fr; ap += !(fl & AUDCLNT_BUFFERFLAGS_SILENT);
+            }
+            if (bad || FAILED(hr)) { logf("audio: device error %08X, reconnecting", (unsigned)hr); break; }
         }
+        ci->Stop(); ro->Stop();
     }
+done:
+    if (cc) cc->Release(); if (rc) rc->Release(); if (ev) CloseHandle(ev); if (f) CoTaskMemFree(f);
+    if (ci) ci->Release(); if (ro) ro->Release(); if (outDev) outDev->Release();
+}
+
+// Capture card audio -> default output. Self-healing: survives output switches, unplugging and driver resets.
+static void audioThread(std::wstring want) {
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    IMMDeviceEnumerator* en = nullptr;
+    if (FAILED(CoCreateInstance(kCLSID_MMDevEnum, nullptr, CLSCTX_ALL, kIID_MMDevEnum, (void**)&en))) return;
+    bool first = true;
+    while (!gQuit) {
+        if (IMMDevice* cap = pickCapture(en, want, first)) { audioSession(en, cap); cap->Release(); }
+        else if (first) logf("audio: no matching capture endpoint (use --audio), retrying");
+        first = false;
+        for (int k = 0; k < 10 && !gQuit; k++) Sleep(100);   // retry after 1 s
+    }
+    en->Release();
 }
 
 // ---------------------------------------------------------------- GPU
-static const char* kHLSL = R"(
-cbuffer C : register(b0) { uint W, H, GW, GH, FULL; float T; uint HUD, p1; float4 HR; }
-SamplerState L : register(s0);
-#ifdef E_CONV
-Texture2D<float> TY : register(t0); Texture2D<float2> TUV : register(t1);
-RWTexture2D<unorm float4> O : register(u0);
-[numthreads(8,8,1)] void main(uint3 id : SV_DispatchThreadID) {
-  if (id.x >= W || id.y >= H) return;
-  float y = TY[id.xy]; float2 c = TUV.SampleLevel(L, (id.xy + 0.5) / float2(W, H), 0) - 128.0/255.0;
-  if (!FULL) { y = (y - 16.0/255.0) * (255.0/219.0); c *= 255.0/224.0; }
-  float3 r = float3(y + 1.5748*c.y, y - 0.1873*c.x - 0.4681*c.y, y + 1.8556*c.x);   // BT.709
-  O[id.xy] = float4(saturate(r), 1);
-}
-#endif
-#ifdef E_DOWN
-Texture2D<float> TY : register(t0); RWTexture2D<unorm float> O : register(u0);
-[numthreads(8,8,1)] void main(uint3 id : SV_DispatchThreadID) {
-  if (id.x >= W/4 || id.y >= H/4) return;
-  float s = 0; [unroll] for (int j = 0; j < 4; j++) [unroll] for (int i = 0; i < 4; i++) s += TY[id.xy*4 + uint2(i,j)];
-  O[id.xy] = s / 16;
-}
-#endif
-#ifdef E_ME
-// Symmetric block matching on the quarter-res luma: find v so prev(p - v/2) ~= next(p + v/2) at the midpoint frame.
-Texture2D<float> QA : register(t0); Texture2D<float> QB : register(t1); Texture2D<float4> MVP : register(t2);
-RWTexture2D<float4> O : register(u0);
-float sad16(float2 o, float2 v, float2 iq) { float s = 0;
-  [unroll] for (int j = 0; j < 4; j++) [unroll] for (int i = 0; i < 4; i++) { float2 p = o + float2(i*2+1, j*2+1);
-    s += abs(QA.SampleLevel(L, (p - 0.5*v)*iq, 0) - QB.SampleLevel(L, (p + 0.5*v)*iq, 0)); }
-  return s * 4; }
-float sad64(float2 o, float2 v, float2 iq) { float s = 0;
-  [loop] for (int j = 0; j < 8; j++) [unroll] for (int i = 0; i < 8; i++) { float2 p = o + float2(i, j) + 0.5;
-    s += abs(QA.SampleLevel(L, (p - 0.5*v)*iq, 0) - QB.SampleLevel(L, (p + 0.5*v)*iq, 0)); }
-  return s; }
-float pen(float2 v) { return 0.012 * (abs(v.x) + abs(v.y)); }
-[numthreads(8,8,1)] void main(uint3 id : SV_DispatchThreadID) {
-  if (id.x >= GW || id.y >= GH) return;
-  float2 iq = 1.0 / float2(W/4, H/4), o = id.xy * 4.0;
-  float2 bv = 0; float bc = sad16(o, 0, iq) * 0.9;
-  float2 pv = MVP[id.xy].xy; float pc = sad16(o, pv, iq) + pen(pv); if (pc < bc) { bc = pc; bv = pv; }
-  [loop] for (int y = -16; y <= 16; y += 2) [loop] for (int x = -16; x <= 16; x += 2) {
-    float2 v = float2(x, y); float c = sad16(o, v, iq) + pen(v); if (c < bc) { bc = c; bv = v; } }
-  bc = sad64(o, bv, iq) + pen(bv); if (all(bv == 0)) bc *= 0.9;
-  [loop] for (int k = 0; k < 2; k++) { float st = k ? 0.5 : 1.0; float2 base = bv;
-    [loop] for (int dy = -1; dy <= 1; dy++) [loop] for (int dx = -1; dx <= 1; dx++) {
-      if (dx == 0 && dy == 0) continue; float2 v = base + float2(dx, dy) * st;
-      float c = sad64(o, v, iq) + pen(v); if (c < bc) { bc = c; bv = v; } } }
-  O[id.xy] = float4(bv, bc, 0);   // vector + match cost (confidence)
-}
-#endif
-#ifdef E_MED
-Texture2D<float4> MI : register(t0); RWTexture2D<float4> O : register(u0);
-[numthreads(8,8,1)] void main(uint3 id : SV_DispatchThreadID) {
-  if (id.x >= GW || id.y >= GH) return;
-  float2 v[9]; int k = 0;
-  [unroll] for (int dy = -1; dy <= 1; dy++) [unroll] for (int dx = -1; dx <= 1; dx++)
-    v[k++] = MI[clamp(int2(id.xy) + int2(dx, dy), int2(0,0), int2(GW-1, GH-1))].xy;
-  int b = 4; float bd = 1e9;
-  [unroll] for (int a = 0; a < 9; a++) { float d = 0; [unroll] for (int c = 0; c < 9; c++) d += length(v[a] - v[c]);
-    if (d < bd) { bd = d; b = a; } }
-  O[id.xy] = float4(v[b], MI[id.xy].z, 0);
-}
-#endif
-#ifdef E_WARP
-// Frame at time T in (0,1) between A and B. Falls back to the real frame wherever motion is untrustworthy:
-// static pixels (HUD/text), the minimap rect, low-confidence blocks (map screens), occlusions.
-Texture2D<float4> RA : register(t0); Texture2D<float4> RB : register(t1); Texture2D<float4> MV : register(t2);
-RWTexture2D<unorm float4> O : register(u0);
-float mx3(float3 v) { return max(v.x, max(v.y, v.z)); }
-[numthreads(8,8,1)] void main(uint3 id : SV_DispatchThreadID) {
-  if (id.x >= W || id.y >= H) return;
-  float2 p = id.xy + 0.5, inv = 1.0 / float2(W, H);
-  float4 m = MV.SampleLevel(L, ((p - 8.0) / 16.0) / float2(GW, GH), 0);
-  float2 v = m.xy * 4.0, qa = (p - v*T)*inv, qb = (p + v*(1-T))*inv;
-  float3 A0 = RA[id.xy].rgb, B0 = RB[id.xy].rgb, nearest = T < 0.5 ? A0 : B0;
-  float3 a = RA.SampleLevel(L, qa, 0).rgb, b = RB.SampleLevel(L, qb, 0).rgb;
-  float3 w = lerp(a, b, T);
-  w = lerp(w, lerp(A0, B0, T), saturate((mx3(abs(a - b)) - 0.08) * 5.0));    // occlusion
-  w = lerp(nearest, w, saturate((14.0 - m.z) / 6.0));                         // only truly failed matches
-  if (HUD) {
-    // a pixel identical in both frames is overlay (HUD/text): never move it
-    w = lerp(B0, w, saturate((mx3(abs(A0 - B0)) - 0.015) * 30.0));
-    // and never drag such static pixels onto moving ones (stops HUD "ghost copies")
-    if (dot(v, v) > 2.0) {
-      float sa = mx3(abs(RA.SampleLevel(L, qa, 0).rgb - RB.SampleLevel(L, qa, 0).rgb));
-      float sb = mx3(abs(RA.SampleLevel(L, qb, 0).rgb - RB.SampleLevel(L, qb, 0).rgb));
-      float stat = 1 - saturate((min(sa, sb) - 0.015) * 30.0);           // sample sits on a static (HUD) pixel
-      float diff = saturate((mx3(abs(a - b)) - 0.05) * 10.0);            // ...and the two samples disagree
-      w = lerp(w, lerp(A0, B0, T), stat * diff);
-    }
-    float2 n = p * inv; if (all(n >= HR.xy) && all(n <= HR.zw)) w = B0;     // minimap
-  }
-  O[id.xy] = float4(w, 1);
-}
-#endif
-#ifdef E_VS
-void main(uint i : SV_VertexID, out float4 pos : SV_Position, out float2 uv : TEXCOORD) {
-  uv = float2((i << 1) & 2, i & 2); pos = float4(uv * float2(2, -2) + float2(-1, 1), 0, 1); }
-#endif
-#ifdef E_PS
-Texture2D<float4> SRC : register(t0);
-cbuffer V : register(b1) { float VON, VSTR, VRAD, VSOFT, VASP, v0, v1, v2; }
-// Vignette remover: same model as the game's pass (aspect-corrected radial distance, inner radius -> falloff),
-// divided back out in linear light.
-float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target {
-  float3 c = SRC.SampleLevel(L, uv, 0).rgb;
-  if (VON > 0.5) {
-    float2 d = (uv - 0.5) * float2(VASP, 1);
-    float r = length(d) / length(float2(VASP, 1) * 0.5);          // 0 centre .. 1 corner
-    float v = 1 - VSTR * smoothstep(VRAD * (1 - VSOFT), VRAD, r);
-    c = pow(saturate(pow(c, 2.2) / max(v, 0.15)), 1 / 2.2);
-  }
-  return float4(c, 1); }
-#endif
-)";
+#include "build/shaders.h"   // precompiled from shaders.hlsl by gen_shaders.cpp
 
 static ID3D11Buffer *gCB, *gCBV; static ID3D11SamplerState* gSmp;
 static ID3D11Device* D; static ID3D11DeviceContext* C; static IDXGISwapChain1* SC;
 static ID3D11RenderTargetView* rtv; static UINT bw, bh, scFlags;
 static ID3D11VertexShader* vs; static ID3D11PixelShader* ps; static int outN;
 
-static ID3DBlob* compile(const char* def, const char* target) {
-    D3D_SHADER_MACRO m[] = {{def, "1"}, {nullptr, nullptr}};
-    ID3DBlob *b = nullptr, *e = nullptr;
-    HRESULT hr = D3DCompile(kHLSL, strlen(kHLSL), def, m, nullptr, "main", target, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &b, &e);
-    if (FAILED(hr)) { if (e) MessageBoxA(nullptr, (char*)e->GetBufferPointer(), def, 0); die(L"Shader compile failed", hr); }
-    return b;
+static ID3D11ComputeShader* cs(const unsigned char* b, size_t n) {
+    ID3D11ComputeShader* s; HR(D->CreateComputeShader(b, n, nullptr, &s), L"CreateComputeShader"); return s;
 }
-static ID3D11ComputeShader* cs(const char* def) {
-    logf("compiling %s", def);
-    ID3DBlob* b = compile(def, "cs_5_0"); ID3D11ComputeShader* s;
-    HR(D->CreateComputeShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &s), L"CreateComputeShader"); return s;
-}
+#define CS(x) cs(SH_##x, sizeof SH_##x)
 struct Tex { ID3D11Texture2D* t; ID3D11ShaderResourceView* s; ID3D11UnorderedAccessView* u; };
 static Tex mk(UINT w, UINT h, DXGI_FORMAT f, bool uav) {
     D3D11_TEXTURE2D_DESC d = {w, h, 1, 1, f, {1, 0}, D3D11_USAGE_DEFAULT,
@@ -406,10 +315,9 @@ static void run(ID3D11ComputeShader* s, std::initializer_list<ID3D11ShaderResour
     C->CSSetShaderResources(0, 3, z); C->CSSetUnorderedAccessViews(0, 1, &zu, nullptr);
 }
 // ---------------------------------------------------------------- settings / overlay UI (Direct2D + DirectWrite)
-static const GUID kCLSID_Blur = {0x1feb6d69,0x2fe6,0x4ac9,{0x8c,0x58,0x1d,0x7f,0x93,0xe7,0xa6,0xa5}};
-static ID3D11Texture2D *gBB, *backCopy;
-static ID2D1Factory1* d2f; static ID2D1DeviceContext* dc; static ID2D1Bitmap1 *d2Target, *d2Back;
-static ID2D1SolidColorBrush* br; static ID2D1Effect* blur;
+static ID3D11Texture2D* gBB;
+static ID2D1Factory1* d2f; static ID2D1DeviceContext* dc; static ID2D1Bitmap1* d2Target;
+static ID2D1SolidColorBrush* br;
 static IDWriteTextFormat *fTitle, *fLabel, *fValue, *fCenter, *fSmall, *fCap, *fNote, *fMark;
 
 static void saveIni() {
@@ -512,7 +420,6 @@ static void initUI(IDXGIDevice1* dd) {
     dc->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
     { D2D1_COLOR_F wc = {1, 1, 1, 1}; dc->CreateSolidColorBrush(&wc, nullptr, &br);
       D2D1_COLOR_F ac = {0xd9 / 255.f, 0x23 / 255.f, 0x2e / 255.f, 1}; dc->CreateSolidColorBrush(&ac, nullptr, &brAcc); }
-    HR(dc->CreateEffect(kCLSID_Blur, &blur), L"Blur effect");
     HR(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), (IUnknown**)&gDW), L"DirectWrite");
     auto tf = [&](const wchar_t* fam, float sz, DWRITE_FONT_WEIGHT w, DWRITE_TEXT_ALIGNMENT al) {
         IDWriteTextFormat* f; gDW->CreateTextFormat(fam, nullptr, w, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, sz, L"en-us", &f);
@@ -546,20 +453,15 @@ static void makeRTV() {
     D2D1_BITMAP_PROPERTIES1 bp = {{DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED}, 96, 96,
                                   D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW, nullptr};
     HR(dc->CreateBitmapFromDxgiSurface(su, &bp, &d2Target), L"D2D target"); su->Release();
-    d.BindFlags = D3D11_BIND_SHADER_RESOURCE; d.MiscFlags = 0; d.CPUAccessFlags = 0; d.Usage = D3D11_USAGE_DEFAULT;
-    HR(D->CreateTexture2D(&d, nullptr, &backCopy), L"backdrop texture");
-    backCopy->QueryInterface(__uuidof(IDXGISurface), (void**)&su); bp.bitmapOptions = D2D1_BITMAP_OPTIONS_NONE;
-    HR(dc->CreateBitmapFromDxgiSurface(su, &bp, &d2Back), L"D2D backdrop"); su->Release();
-    blur->SetInput(0, d2Back, TRUE);
 }
 static void freeRTV() {
-    dc->SetTarget(nullptr); blur->SetInput(0, nullptr, TRUE);
-    d2Target->Release(); d2Back->Release(); backCopy->Release(); rtv->Release(); gBB->Release();
+    dc->SetTarget(nullptr);
+    d2Target->Release(); rtv->Release(); gBB->Release();
 }
 
 static void drawUI() {
     double t = now(); float dt = (float)std::min(0.05, t - U.tLast); U.tLast = t;
-    std::vector<Ev> ev; { std::lock_guard<std::mutex> l(gEvM); ev.swap(gEvQ); }
+    std::vector<Ev> ev; { std::lock_guard<std::mutex> l(gEvM); ev.swap(gEvQ); gEvPending = false; }
     bool down = false, up = false;
     for (auto& e : ev) { U.mx = e.x; U.my = e.y; if (e.t == 1) { down = true; U.down = true; } if (e.t == 2) { up = true; U.down = false; } }
     if (gMenuKey.exchange(false)) setMenu(!U.open);
@@ -725,7 +627,13 @@ static void drawUI() {
     if (up) U.active = 0;
 }
 
-static void show(ID3D11ShaderResourceView* srv) {
+static ID3D11ShaderResourceView* gShown; static float gShownVig[4];
+// Returns without touching the GPU when the frame, vignette settings and overlay are unchanged.
+static void show(ID3D11ShaderResourceView* srv, bool unique = false, ID3D11ShaderResourceView* wb = nullptr, ID3D11ShaderResourceView* wm = nullptr) {
+    float vk[4] = {gVig ? 1.f : 0.f, gVigStr, gVigRad, gVigSoft};
+    bool uiIdle = !gStats && U.home <= 0.01f && U.anim <= 0 && !gEvPending && !gMenuKey && !gResize;
+    if (!unique && srv == gShown && uiIdle && !memcmp(vk, gShownVig, sizeof vk)) return;
+    gShown = unique ? nullptr : srv; memcpy(gShownVig, vk, sizeof vk);
     if (gResize.exchange(false)) {
         RECT r; GetClientRect(gWnd, &r);
         if (r.right > 0 && r.bottom > 0) {
@@ -737,14 +645,15 @@ static void show(ID3D11ShaderResourceView* srv) {
     float s = std::min(bw / (float)W, bh / (float)H);
     D3D11_VIEWPORT vp = {(bw - W * s) / 2, (bh - H * s) / 2, W * s, H * s, 0, 1};
     float black[4] = {0, 0, 0, 1};
-    float vv[12] = {gVig ? 1.f : 0.f, gVigStr, gVigRad, gVigSoft, W / (float)H};
+    float vv[12] = {gVig ? 1.f : 0.f, gVigStr, gVigRad, gVigSoft, W / (float)H, wb ? 1.f : 0.f};
     C->UpdateSubresource(gCBV, 0, nullptr, vv, 0, 0);
     C->ClearRenderTargetView(rtv, black); C->OMSetRenderTargets(1, &rtv, nullptr); C->RSSetViewports(1, &vp);
     C->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    C->VSSetShader(vs, nullptr, 0); C->PSSetShader(ps, nullptr, 0); C->PSSetShaderResources(0, 1, &srv);
-    C->PSSetSamplers(0, 1, &gSmp); C->PSSetConstantBuffers(1, 1, &gCBV);
+    C->VSSetShader(vs, nullptr, 0); C->PSSetShader(ps, nullptr, 0);
+    ID3D11ShaderResourceView* in3[3] = {srv, wb, wm}; C->PSSetShaderResources(0, 3, in3);
+    C->PSSetSamplers(0, 1, &gSmp); C->PSSetConstantBuffers(0, 1, &gCB); C->PSSetConstantBuffers(1, 1, &gCBV);
     C->Draw(3, 0);
-    ID3D11ShaderResourceView* z = nullptr; C->PSSetShaderResources(0, 1, &z);
+    ID3D11ShaderResourceView* z3[3] = {}; C->PSSetShaderResources(0, 3, z3);
     drawUI();
     bool tear = gTear && gTearOK && !gLS;   // loop is paced by WaitForVBlank, so never block here
     SC->Present(0, tear ? DXGI_PRESENT_ALLOW_TEARING : 0);
@@ -769,9 +678,8 @@ static void renderThread() {
     fa->MakeWindowAssociation(gWnd, DXGI_MWA_NO_ALT_ENTER);
     initUI(dd); makeRTV(); logf("swapchain ok %ux%u tearing=%d", bw, bh, (int)gTearOK);
 
-    ID3D11ComputeShader *csConv = cs("E_CONV"), *csDown = cs("E_DOWN"), *csME = cs("E_ME"), *csMed = cs("E_MED"), *csWarp = cs("E_WARP");
-    ID3DBlob* b = compile("E_VS", "vs_5_0"); D->CreateVertexShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &vs);
-    b = compile("E_PS", "ps_5_0"); D->CreatePixelShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &ps);
+    ID3D11ComputeShader *csConv = CS(CONV), *csDown = CS(DOWN), *csME = CS(ME), *csMed = CS(MED), *csWarp = CS(WARP);
+    D->CreateVertexShader(SH_VS, sizeof SH_VS, nullptr, &vs); D->CreatePixelShader(SH_PS, sizeof SH_PS, nullptr, &ps);
     D3D11_SAMPLER_DESC smd = {D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE_ADDRESS_CLAMP,
                               D3D11_TEXTURE_ADDRESS_CLAMP, 0, 1, D3D11_COMPARISON_NEVER, {0, 0, 0, 0}, 0, D3D11_FLOAT32_MAX};
     logf("shaders ok");
@@ -789,7 +697,6 @@ static void renderThread() {
     Tex mv = mk(GW, GH, DXGI_FORMAT_R16G16B16A16_FLOAT, true), mv2 = mk(GW, GH, DXGI_FORMAT_R16G16B16A16_FLOAT, true);
     Tex out = mk(W, H, DXGI_FORMAT_R8G8B8A8_UNORM, true);
 
-    std::vector<uint8_t> fb((size_t)W * H * 3 / 2);
     IDXGIOutput* outp = nullptr; SC->GetContainingOutput(&outp);
     // Display-clock pacing: every vblank shows the frame for "now", interpolated between the last two
     // unique game frames A -> B. At 120 Hz a 30 fps game gets 4 evenly spaced frames per game frame.
@@ -806,17 +713,24 @@ static void renderThread() {
             if (memcmp(cur, last, sizeof cur)) { if (last[0] >= 0) changed = tn; memcpy(last, cur, sizeof cur); }
             if (changed > 0 && !U.down && tn - changed > 0.3) { saveIni(); changed = 0; }
         }
-        bool fresh = false; double t = 0;
+        bool fresh = false; double t = 0; IMFMediaBuffer* mb = nullptr;
         {
             std::lock_guard<std::mutex> l(S.m);
-            if (S.fresh) { S.buf.swap(fb); fresh = true; t = S.t; S.fresh = false; }
-            S.dups = 0;
+            if (S.fresh) { mb = S.mb; S.mb = nullptr; fresh = true; t = S.t; S.fresh = false; }
         }
+        if (IsIconic(gWnd)) { if (mb) mb->Release(); Sleep(30); continue; }   // minimized: no GPU work at all
         int fsel = gFpsSel; bool realOnly = gLS || fsel == 0; bool fg = gFG && !realOnly;
-        if (fresh && fb.size() == (size_t)W * H * 3 / 2) {
+        BYTE* p = nullptr; LONG pitch = 0; IMF2DBuffer* b2 = nullptr;
+        if (mb) {
+            if (SUCCEEDED(mb->QueryInterface(IID_PPV_ARGS(&b2))) && SUCCEEDED(b2->Lock2D(&p, &pitch)) && pitch > 0) {}
+            else { if (b2) { b2->Release(); b2 = nullptr; } pitch = (LONG)W; if (FAILED(mb->Lock(&p, nullptr, nullptr))) p = nullptr; }
+        }
+        if (fresh && p) {
             std::swap(A, B); haveA = haveB; haveB = true; ta = tb; tb = t;   // newest frame overwrites the oldest slot
-            C->UpdateSubresource(tY.t, 0, nullptr, fb.data(), W, 0);
-            C->UpdateSubresource(tUV.t, 0, nullptr, fb.data() + (size_t)W * H, W, 0);
+            C->UpdateSubresource(tY.t, 0, nullptr, p, pitch, 0);              // straight from the capture buffer
+            C->UpdateSubresource(tUV.t, 0, nullptr, p + (size_t)pitch * H, pitch, 0);
+            if (b2) { b2->Unlock2D(); b2->Release(); } else mb->Unlock();
+            mb->Release(); mb = nullptr;
             cbd.FULL = gFullRange; cbd.HUD = gHud; C->UpdateSubresource(cb, 0, nullptr, &cbd, 0, 0);
             run(csConv, {tY.s, tUV.s}, rgb[B].u, W, H);
             run(csDown, {tY.s}, lq[B].u, QW, QH);
@@ -826,6 +740,7 @@ static void renderThread() {
             }
             inN++;
         }
+        if (mb) { if (p) { if (b2) { b2->Unlock2D(); b2->Release(); } else mb->Unlock(); } mb->Release(); }
         if (!haveB) continue;
         if (realOnly && !fresh && (gLS || !U.busy)) continue;   // 30 fps / Lossless Scaling mode: present only real frames
         double target = fsel == 1 ? 60 : fsel == 2 ? 120 : 0, Pd = target > 0 ? std::max(1 / target, vb) : vb;
@@ -840,11 +755,14 @@ static void renderThread() {
             if (T >= 0.999f) show(rgb[B].s);
             else {
                 cbd.T = T; cbd.FULL = gFullRange; cbd.HUD = gHud; C->UpdateSubresource(cb, 0, nullptr, &cbd, 0, 0);
-                run(csWarp, {rgb[A].s, rgb[B].s, mv2.s}, out.u, W, H);
-                show(out.s);
+                float sc = std::min(bw / (float)W, bh / (float)H);
+                if (fabsf(sc - 1) < 0.001f) show(rgb[A].s, true, rgb[B].s, mv2.s);   // exactly 1:1: warp straight into the back buffer
+                else { run(csWarp, {rgb[A].s, rgb[B].s, mv2.s}, out.u, W, H); show(out.s, true); }   // scaled: full-res warp, then filter
             }
         }
         if (tn - tStat >= 1.0) {
+            IDXGIOutput* o2 = nullptr;   // window may have moved to another monitor
+            if (SUCCEEDED(SC->GetContainingOutput(&o2))) { if (outp) outp->Release(); outp = o2; }
             gInFps = (float)(inN / (tn - tStat)); gOutFps = (float)(outN / (tn - tStat));
             static int ls = 0; if (ls++ < 8) logf("render/s: in %d out %d  vblank %.2f ms", inN, outN, vb * 1000);
             wchar_t ti[160];
@@ -874,7 +792,7 @@ static void toggleFullscreen() {
     fs = !fs; gIsFull = fs;
 }
 static void pushEv(int t, LPARAM l) {
-    std::lock_guard<std::mutex> g(gEvM); gEvQ.push_back({t, (float)(short)LOWORD(l), (float)(short)HIWORD(l)});
+    std::lock_guard<std::mutex> g(gEvM); gEvQ.push_back({t, (float)(short)LOWORD(l), (float)(short)HIWORD(l)}); gEvPending = true;
 }
 static bool hideCursor() { return gIsFull && !gMenuOpen && now() - gLastMove.load() > 2.5; }
 static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
@@ -910,7 +828,9 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     QueryPerformanceFrequency(&gQpf);
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     timeBeginPeriod(1); SetProcessDPIAware();
-    wcscpy(gIni, (appDir() + L"\PhantomFrame.ini").c_str()); loadIni();
+    wcscpy(gIni, (appDir() + L"\\PhantomFrame.ini").c_str());
+    MoveFileExW((appDir() + L"PhantomFrame.ini").c_str(), gIni, MOVEFILE_REPLACE_EXISTING);   // v2.0 saved to %APPDATA%\PhantomFramePhantomFrame.ini
+    loadIni();
     gLastMove = now();
     int argc; LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     int dev = -1, mode = -1; bool list = false, audio = true; std::wstring aud;
@@ -936,7 +856,6 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     if (gAutoUpd && isInstalled()) std::thread([] { Sleep(3000); updateThread(); }).detach();
     { wchar_t b[8]; GetPrivateProfileStringW(L"PhantomFrame", L"fullscreen", L"0", b, 8, gIni); if (_wtoi(b)) toggleFullscreen(); }
     logf("window hwnd=0x%llX class=PhantomFrame", (unsigned long long)(UINT_PTR)gWnd);
-    gEv = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     std::thread(renderThread).detach();
     std::thread(captureThread).detach();
     if (audio) std::thread(audioThread, aud).detach();
