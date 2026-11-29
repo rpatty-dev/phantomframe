@@ -1,0 +1,25 @@
+#include <winver.h>
+#include "version.h"
+1 ICON "../assets/icon.ico"
+1 24 "app.manifest"
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION PF_VERSION_RC
+PRODUCTVERSION PF_VERSION_RC
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "CompanyName", "Percy"
+      VALUE "FileDescription", "PhantomFrame"
+      VALUE "ProductName", "PhantomFrame"
+      VALUE "ProductVersion", PF_VERSION
+      VALUE "FileVersion", PF_VERSION
+      VALUE "LegalCopyright", "Percy"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END

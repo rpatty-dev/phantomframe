@@ -1,0 +1,26 @@
+#include <winver.h>
+#include "version.h"
+1 ICON "../assets/icon.ico"
+1 24 "app.manifest"
+101 10 "build/PhantomFrame.exe"
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION PF_VERSION_RC
+PRODUCTVERSION PF_VERSION_RC
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "CompanyName", "Percy"
+      VALUE "FileDescription", "PhantomFrame Setup"
+      VALUE "ProductName", "PhantomFrame"
+      VALUE "ProductVersion", PF_VERSION
+      VALUE "FileVersion", PF_VERSION
+      VALUE "LegalCopyright", "Percy"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END
