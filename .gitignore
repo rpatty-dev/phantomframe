@@ -5,3 +5,4 @@ __pycache__/
 *.npy
 settings.json
 .venv/
+native/build/

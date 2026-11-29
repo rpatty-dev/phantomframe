@@ -4,7 +4,7 @@
 
 <h1 align="center">PhantomFrame</h1>
 
-<h3 align="center">Your console runs GTA VI at 30 FPS. Your PC shows it at 60.</h3>
+<h3 align="center">Your console runs GTA VI at 30 FPS. Your PC shows it at 60, 120 or 144.</h3>
 
 <p align="center">
   Real-time, motion-compensated frame generation for console gameplay captured over HDMI.<br>
@@ -13,19 +13,52 @@
 
 ---
 
-## ⚡ Quick setup
+## 🚀 PhantomFrame 2.0 for Windows
 
-### Windows
+PhantomFrame 2.0 is a rewrite as a single native Windows app (C++, Direct3D 11, about 0.5 MB). No Python, no setup scripts and no admin rights.
 
-1. Plug your capture card into the PC and the console into the capture card.
-2. Press **Start**, type `PowerShell` and open it.
-3. Paste this line and press **Enter**:
+### Install
 
-   ```powershell
-   irm https://raw.githubusercontent.com/rpatty-dev/phantomframe/main/install.ps1 | iex
-   ```
+**Easiest:** download **[PhantomFrame-Setup.exe](https://github.com/rpatty-dev/phantomframe/releases/latest/download/PhantomFrame-Setup.exe)** from the latest release and run it.
 
-4. PhantomFrame opens when the install is done. Next time, double-click **Launch.bat** in the **PhantomFrame** folder on your Desktop.
+**Or** paste this into PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/rpatty-dev/phantomframe/main/install.ps1 | iex
+```
+
+PhantomFrame installs to `%LOCALAPPDATA%\Programs\PhantomFrame` with a Start menu shortcut. Remove it from **Settings → Apps** like any other app. Prefer no installer? `PhantomFrame.exe` on the release page also runs portable.
+
+**Updating from 1.x:** the old Python version updates itself to 2.0 automatically. Once it says the update is installed, restart PhantomFrame from the Start menu.
+
+### What's new in 2.0
+- **Smooth at any refresh rate.** Your display drives the timing, and each refresh shows the frame for that exact moment. A 30 fps game becomes 60, 120 or your monitor's maximum (144 Hz too), and frame timing comes from the capture card's own timestamps, so there's no stutter.
+- **Lower latency.** Native capture via Media Foundation, GPU motion search, flip-model presentation and no Python in the loop.
+- **HUD and minimap protection.** Static overlays, the minimap and map screens never wobble.
+- **Vignette remover** with strength, radius and softness sliders.
+- **New settings menu** in the Percy style. Open it with the floating **P.** button (bottom right) or with **M**, **Home** or **Tab**.
+- **External frame-gen mode.** Shows real frames only, keeps a stable `PhantomFrame` window, and lets you run your own separately installed frame-generation app on top. PhantomFrame does not include or ship any third-party software.
+- **Auto-updates.** Checks GitHub on startup, downloads in the background, and installs when you quit (or straight away from **Settings → Updates**).
+- Audio passthrough from the capture card, and settings saved instantly to `%APPDATA%\PhantomFrame\PhantomFrame.ini`.
+
+### Controls (2.0)
+| Key | Action |
+|---|---|
+| M / Home / Tab | settings |
+| F11 / Alt+Enter / double-click | full screen (borderless) |
+| F | frame generation on/off |
+| T | tearing (lowest latency) |
+| R | full / limited RGB range |
+| Esc | close settings, or quit |
+
+### Build from source
+`native\build.bat` with MinGW-w64 (g++ and windres). It produces `native\build\PhantomFrame.exe` and `native\build\PhantomFrame-Setup.exe`.
+
+---
+
+## 🍎 Classic version (macOS)
+
+The original Python PhantomFrame is still here for macOS. The sections below describe that classic version.
 
 ### macOS
 

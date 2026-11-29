@@ -90,7 +90,8 @@ class UpdateChecker(QObject):
     def run(self) -> None:
         try:
             tag = fetch_latest_version()
-            if not tag or version_key(tag) <= version_key(APP_VERSION):
+            # 2.x is the native Windows app: Windows copies move to it, macOS stays on the classic 1.x line
+            if not tag or version_key(tag) <= version_key(APP_VERSION) or (sys.platform != "win32" and version_key(tag) >= (2,)):
                 self.up_to_date.emit()
                 return
             install_latest()
